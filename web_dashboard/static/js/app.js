@@ -109,7 +109,14 @@
     appendMessage(role, content, isError);
   }
 
+  // --- Pending interrupt decisions (batch all before sending) ---
+  let pendingInterrupts = [];  // [{interrupt_id, card}, ...]
+  let collectedDecisions = {}; // interrupt_id -> {decision, card}
+
   function appendApprovalCard(interrupts) {
+    pendingInterrupts = [];
+    collectedDecisions = {};
+
     interrupts.forEach(function (intr) {
       var card = document.createElement('div');
       card.className = 'approval-card';
@@ -125,19 +132,100 @@
       var approveBtn = document.createElement('button');
       approveBtn.className = 'btn-approve';
       approveBtn.textContent = '批准';
-      approveBtn.addEventListener('click', function () { handleApproval(intr.interrupt_id, 'approved', card); });
+      approveBtn.addEventListener('click', function () { collectDecision(intr.interrupt_id, 'approved', card); });
 
       var rejectBtn = document.createElement('button');
       rejectBtn.className = 'btn-reject';
       rejectBtn.textContent = '拒绝';
-      rejectBtn.addEventListener('click', function () { handleApproval(intr.interrupt_id, 'rejected', card); });
+      rejectBtn.addEventListener('click', function () { collectDecision(intr.interrupt_id, 'rejected', card); });
 
       actions.appendChild(approveBtn);
       actions.appendChild(rejectBtn);
       card.appendChild(actions);
       messagesEl.appendChild(card);
+
+      pendingInterrupts.push({ interrupt_id: intr.interrupt_id, card: card });
     });
     scrollToBottom();
+  }
+
+  function collectDecision(interruptId, decision, cardEl) {
+    // Disable buttons on this card
+    var btns = cardEl.querySelectorAll('button');
+    btns.forEach(function (b) { b.disabled = true; });
+    cardEl.style.opacity = '0.6';
+
+    collectedDecisions[interruptId] = { decision: decision, card: cardEl };
+
+    // Check if all interrupts have been decided
+    var allDecided = pendingInterrupts.every(function (p) {
+      return collectedDecisions[p.interrupt_id] != null;
+    });
+
+    if (allDecided) {
+      // Build the full list and send as batch
+      var responses = pendingInterrupts.map(function (p) {
+        return {
+          interrupt_id: p.interrupt_id,
+          decision: collectedDecisions[p.interrupt_id].decision,
+        };
+      });
+      submitApprovalBatch(responses);
+    }
+  }
+
+  async function submitApprovalBatch(responses) {
+    showLoading(true);
+
+    try {
+      var res = await fetch('/api/chat/approve', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          session_id: sessionId,
+          approvals: responses,
+        }),
+      });
+      if (handleUnauthorized(res)) return;
+      var body = await res.json();
+      showLoading(false);
+      pendingInterrupts = [];
+      collectedDecisions = {};
+
+      if (body.status === 'error') {
+        pendingApproval = false;
+        addMessage('assistant', body.message || '审批失败', true);
+        setInputEnabled(true);
+        return;
+      }
+
+      var data = body.data || {};
+      if (data.agent_status === 'completed') {
+        pendingApproval = false;
+        addMessage('assistant', data.result || '');
+        setInputEnabled(true);
+      } else if (data.agent_status === 'approval_required') {
+        // Chained approval: the resume triggered more interrupts
+        pendingApproval = true;
+        setInputEnabled(false);
+        appendApprovalCard(data.interrupts || []);
+      } else if (data.agent_status === 'error') {
+        pendingApproval = false;
+        addMessage('assistant', data.error_message || 'Agent 错误', true);
+        setInputEnabled(true);
+      } else {
+        pendingApproval = false;
+        if (data.result) addMessage('assistant', data.result);
+        setInputEnabled(true);
+      }
+    } catch (err) {
+      showLoading(false);
+      addMessage('assistant', '网络错误，请稍后重试', true);
+      pendingApproval = false;
+      pendingInterrupts = [];
+      collectedDecisions = {};
+      setInputEnabled(true);
+    }
   }
 
   // --- Tool-call progress UI helpers ---
@@ -268,43 +356,7 @@
     }
   }
 
-  async function handleApproval(interruptId, decision, cardEl) {
-    var btns = cardEl.querySelectorAll('button');
-    btns.forEach(function (b) { b.disabled = true; });
-    showLoading(true);
-
-    try {
-      var res = await fetch('/api/chat/approve', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ session_id: sessionId, interrupt_id: interruptId, decision: decision }),
-      });
-      if (handleUnauthorized(res)) return;
-      var body = await res.json();
-      showLoading(false);
-      pendingApproval = false;
-
-      // Mark card as handled
-      cardEl.style.opacity = '0.6';
-
-      if (body.status === 'error') {
-        addMessage('assistant', body.message || '审批失败', true);
-      } else {
-        var data = body.data || {};
-        if (data.agent_status === 'completed') {
-          addMessage('assistant', data.result || '');
-        } else if (data.agent_status === 'error') {
-          addMessage('assistant', data.error_message || 'Agent 错误', true);
-        }
-      }
-      setInputEnabled(true);
-    } catch (err) {
-      showLoading(false);
-      addMessage('assistant', '网络错误，请稍后重试', true);
-      pendingApproval = false;
-      setInputEnabled(true);
-    }
-  }
+  // handleApproval is replaced by collectDecision + submitApprovalBatch above
 
   async function loadHistory() {
     try {

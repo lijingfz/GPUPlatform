@@ -254,7 +254,7 @@ def invoke_approval(
     approval_responses: list[dict],
     token: str = "",
 ) -> dict[str, Any]:
-    """Send approval responses to the AgentCore Runtime agent.
+    """Send approval responses to the AgentCore Runtime agent (non-streaming).
 
     Parameters
     ----------
@@ -292,6 +292,110 @@ def invoke_approval(
     return _parse_response(response)
 
 
+def invoke_approval_stream(
+    *,
+    session_id: str,
+    approval_responses: list[dict],
+    token: str = "",
+) -> Generator[dict[str, Any], None, None]:
+    """Send approval responses and stream back tool progress + final result.
+
+    Works identically to ``invoke_agent_stream`` but sends
+    ``approval_responses`` instead of ``prompt``.  This allows the
+    frontend to display tool-call progress cards while the agent
+    resumes execution after approval (e.g. deleting instances in a
+    second region), and to handle chained approvals.
+
+    Yields the same SSE-compatible event dicts as ``invoke_agent_stream``.
+    """
+    client = _get_client()
+    agent_arn = _get_agent_arn()
+
+    payload = json.dumps({
+        "approval_responses": approval_responses,
+        "token": token,
+    }).encode()
+
+    logger.info(
+        "Sending approval (stream) to AgentCore Runtime: arn=%s, session=%s",
+        agent_arn, session_id,
+    )
+
+    try:
+        response = client.invoke_agent_runtime(
+            agentRuntimeArn=agent_arn,
+            runtimeSessionId=session_id,
+            payload=payload,
+        )
+    except Exception as exc:
+        yield {"type": "error", "message": str(exc)}
+        return
+
+    content_type = response.get("contentType", "")
+    logger.info("Approval stream response contentType: %s", content_type)
+
+    if "text/event-stream" not in content_type:
+        parsed = _parse_response(response)
+        yield {"type": "result", "data": parsed}
+        return
+
+    # --- Stream processing (same logic as invoke_agent_stream) ---
+    decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+    final_response: dict[str, Any] | None = None
+    raw_chunks: list[str] = []
+
+    for line in response["response"].iter_lines(chunk_size=10):
+        if not line:
+            continue
+        decoded = decoder.decode(line if isinstance(line, bytes) else line.encode())
+        raw_chunks.append(decoded)
+
+        stripped = decoded.strip()
+        if stripped.startswith("data: "):
+            stripped = stripped[6:]
+        if not stripped:
+            continue
+
+        try:
+            obj = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+
+        if not isinstance(obj, dict):
+            continue
+
+        evt_type = obj.get("type", "")
+        if evt_type in ("tool_start", "tool_end"):
+            yield obj
+            continue
+
+        if "status" in obj:
+            final_response = obj
+            continue
+
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        raw_chunks.append(tail)
+
+    # Fallback: try per-chunk parsing if no final_response found
+    if final_response is None and raw_chunks:
+        for chunk in raw_chunks:
+            chunk = chunk.strip()
+            if chunk.startswith("data: "):
+                chunk = chunk[6:]
+            try:
+                obj = json.loads(chunk)
+                if isinstance(obj, dict) and "status" in obj:
+                    final_response = obj
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    if final_response is not None:
+        yield {"type": "result", "data": final_response}
+    else:
+        yield {"type": "error", "message": "Approval stream ended without a response"}
+
+
 def _safe_decode(data: bytes) -> str:
     """Decode bytes to str, tolerating truncated multi-byte sequences."""
     try:
@@ -322,42 +426,50 @@ def _parse_response(response: dict) -> dict[str, Any]:
     if "text/event-stream" in content_type:
         # Incremental UTF-8 decoder handles multi-byte chars split across chunks
         decoder = codecs.getincrementaldecoder("utf-8")("ignore")
-        text_buf: list[str] = []
-        captured_result: dict[str, Any] | None = None
+        raw_lines: list[str] = []
+        # Track the *last* AgentResponse seen in the stream.
+        # The entrypoint yields tool-progress events followed by the
+        # final AgentResponse.  When a chained approval occurs (resume
+        # triggers another interrupt), the stream may contain multiple
+        # JSON objects — we need the last one with a "status" key.
+        last_agent_response: dict[str, Any] | None = None
 
         for line in response["response"].iter_lines(chunk_size=4096):
             if not line:
                 continue
-            # line is bytes — decode incrementally
             decoded = decoder.decode(line if isinstance(line, bytes) else line.encode())
-            if decoded.startswith("data: "):
-                decoded = decoded[6:]
-            text_buf.append(decoded)
+            raw_lines.append(decoded)
 
-            # Try to parse accumulated content as JSON after each chunk.
-            # Capture the first complete AgentResponse but keep draining.
-            if captured_result is None:
-                raw = "".join(text_buf)
-                try:
-                    result = json.loads(raw)
-                    if isinstance(result, dict) and "status" in result:
-                        captured_result = result
-                        logger.info(
-                            "Captured complete AgentResponse, draining remaining stream"
-                        )
-                except (json.JSONDecodeError, ValueError):
-                    continue
+            # Strip SSE "data: " prefix
+            stripped = decoded.strip()
+            if stripped.startswith("data: "):
+                stripped = stripped[6:]
+            if not stripped:
+                continue
+
+            # Try to parse each line as an independent JSON object
+            try:
+                obj = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError):
+                continue
+
+            if isinstance(obj, dict) and "status" in obj:
+                last_agent_response = obj
+                logger.info(
+                    "Captured AgentResponse (status=%s), continuing to drain stream",
+                    obj.get("status"),
+                )
 
         # Flush any remaining bytes in the decoder
         tail = decoder.decode(b"", final=True)
         if tail:
-            text_buf.append(tail)
+            raw_lines.append(tail)
 
-        if captured_result is not None:
-            return captured_result
+        if last_agent_response is not None:
+            return last_agent_response
 
-        # Fallback: stream ended without a valid JSON response
-        raw = "".join(text_buf)
+        # Fallback: no per-line parse succeeded — try full concatenation
+        raw = "".join(raw_lines)
         try:
             return json.loads(raw)
         except (json.JSONDecodeError, ValueError):

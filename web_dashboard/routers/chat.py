@@ -22,6 +22,7 @@ from web_dashboard.agentcore_client import invoke_agent, invoke_agent_stream, in
 from web_dashboard.dependencies import get_current_user
 from web_dashboard.models import (
     ApiResponse,
+    ApprovalItem,
     ApprovalRequest,
     ChatData,
     ChatRequest,
@@ -150,11 +151,34 @@ async def stream_message(
 
     async def _event_generator():
         try:
-            for event in invoke_agent_stream(
+            # invoke_agent_stream is a synchronous generator that makes
+            # blocking boto3 calls internally.  Run each iteration in a
+            # thread to avoid freezing the uvicorn event loop.
+            import asyncio
+
+            _sentinel = object()
+
+            def _next_event(g):
+                """Wrapper that returns a sentinel instead of raising StopIteration.
+
+                StopIteration cannot propagate through asyncio Futures,
+                so we catch it here and return a sentinel value instead.
+                """
+                try:
+                    return next(g)
+                except StopIteration:
+                    return _sentinel
+
+            loop = asyncio.get_event_loop()
+            gen = invoke_agent_stream(
                 session_id=session_id,
                 prompt=message,
                 token=token,
-            ):
+            )
+            while True:
+                event = await loop.run_in_executor(None, _next_event, gen)
+                if event is _sentinel:
+                    break
                 yield _sse_encode(event)
         except Exception as exc:
             logger.exception("SSE stream error, session=%s", session_id)
@@ -176,23 +200,42 @@ def _sse_encode(data: dict) -> str:
 
 
 @router.post("/approve")
-async def approve(
+def approve(
     request: ApprovalRequest,
     user: dict = Depends(get_current_user),
 ) -> ApiResponse:
-    """Submit an approval decision to the AgentCore Runtime agent.
+    """Submit approval decisions to the AgentCore Runtime agent.
+
+    This is a regular (non-async) endpoint so FastAPI runs it in a
+    thread pool.  The underlying ``invoke_approval`` makes blocking
+    boto3 calls that can take 60+ seconds (agent resumes execution,
+    calls tools, etc.).  Running in a thread prevents blocking the
+    uvicorn event loop.
 
     Requirements: 3.2, 3.3, 6.3
     """
     token = _make_agent_token(user)
 
+    # Build the list of approval responses — batch or legacy single
+    if request.approvals:
+        approval_list = [
+            {"interrupt_id": a.interrupt_id, "decision": a.decision}
+            for a in request.approvals
+        ]
+    elif request.interrupt_id and request.decision:
+        approval_list = [
+            {"interrupt_id": request.interrupt_id, "decision": request.decision}
+        ]
+    else:
+        return ApiResponse(
+            status="error",
+            message="Must provide 'approvals' list or 'interrupt_id'+'decision'",
+        )
+
     try:
         resp = invoke_approval(
             session_id=request.session_id,
-            approval_responses=[{
-                "interrupt_id": request.interrupt_id,
-                "decision": request.decision,
-            }],
+            approval_responses=approval_list,
             token=token,
         )
     except Exception as exc:

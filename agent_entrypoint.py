@@ -124,6 +124,25 @@ def _reset_launch_guard(agent: Any) -> None:
         print("=== LAUNCH_GUARD RESET DONE ===")
 
 
+def _clear_interrupt_state(agent: Any, session_id: str) -> None:
+    """Reset the agent's interrupt state so the next prompt starts fresh.
+
+    Called after a successful approval resume (no further interrupts)
+    and before processing a new user prompt, to prevent Strands from
+    calling ``resume()`` instead of starting a new conversation.
+    """
+    try:
+        if agent._interrupt_state.activated:
+            from strands.interrupt import _InterruptState
+            agent._interrupt_state = _InterruptState()
+            logger.info("Cleared interrupt state for session=%s", session_id)
+            print(f"=== CLEARED INTERRUPT STATE === session={session_id}")
+    except Exception:
+        logger.exception("Failed to clear interrupt state for session=%s", session_id)
+    # Also remove any cached interrupt snapshot
+    _session_interrupt_cache.pop(session_id, None)
+
+
 def _extract_text(result: Any) -> str:
     """Extract text content from an AgentResult."""
     content = getattr(result, "message", {}).get("content", [])
@@ -291,6 +310,12 @@ async def invoke(payload: dict, context):
             return
 
         resp = _build_response(result, session_id, user_id)
+
+        # If the resume completed (not another interrupt), clear interrupt
+        # state so the next prompt doesn't try to resume again.
+        if resp.get("status") != "approval_required":
+            _clear_interrupt_state(agent, session_id)
+
         _store_memory(
             session_id=session_id,
             user_id=user_id,
@@ -323,6 +348,11 @@ async def invoke(payload: dict, context):
 
     # Reset per-invocation launch guard counters (Req 3.7).
     _reset_launch_guard(agent)
+
+    # Clear any stale interrupt state left by a previous approval flow
+    # so that stream_async() starts a fresh conversation instead of
+    # trying to resume() with a string prompt.
+    _clear_interrupt_state(agent, session_id)
 
     # Sanitize messages to fix any toolUse/toolResult mismatches
     # left by a previous interrupted invocation (Req 3.7).

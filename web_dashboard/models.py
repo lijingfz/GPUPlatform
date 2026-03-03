@@ -32,12 +32,26 @@ class ChatRequest(BaseModel):
     message: str
 
 
-class ApprovalRequest(BaseModel):
-    """Approval decision request payload."""
+class ApprovalItem(BaseModel):
+    """Single approval decision within a batch."""
 
-    session_id: str
     interrupt_id: str
     decision: Literal["approved", "rejected"]
+
+
+class ApprovalRequest(BaseModel):
+    """Approval decision request payload.
+
+    Supports batch approval: ``approvals`` contains one decision per
+    interrupt.  For backward compatibility, the legacy single-interrupt
+    fields (``interrupt_id``, ``decision``) are still accepted.
+    """
+
+    session_id: str
+    approvals: Optional[list[ApprovalItem]] = None
+    # Legacy single-interrupt fields (backward compat)
+    interrupt_id: Optional[str] = None
+    decision: Optional[Literal["approved", "rejected"]] = None
 
 
 # ---------------------------------------------------------------------------
